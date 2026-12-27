@@ -1,0 +1,30 @@
+name: RTL Windows build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { path: kit }
+      - uses: actions/checkout@v4
+        with: { repository: storytold/pdfcraft, ref: f1c9835579626ce10e95ceef07753f7192fc7b72, path: pdfcraft }
+      - uses: actions/checkout@v4
+        with: { repository: storytold/craft-libs, ref: 7c33613bb36839aa0d4a471174e29d14babd4b26, path: craft-libs }
+      - name: Apply patches
+        shell: bash
+        run: |
+          git -C craft-libs apply ../kit/rtl/craft-libs.patch
+          git -C pdfcraft apply ../kit/rtl/pdfcraft.patch
+      - name: Build
+        working-directory: pdfcraft
+        run: |
+          cargo xtask models
+          cargo build --release -p pdfcraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-rtl-windows-x64
+          path: pdfcraft/target/release/pdfcraft.exe
