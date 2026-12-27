@@ -1,0 +1,702 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 5b0e78fd..5763ecb3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -226,3 +226,36 @@ vello_common = { path = "vendor/vello_common" }
+ vello_cpu = { path = "vendor/vello_cpu" }
+ 
+ # END port-kit framework patch
++
++[patch."https://github.com/storytold/craft-libs"]
++craft = { path = "../craft-libs/crates/craft" }
++craft-cms = { path = "../craft-libs/crates/cms" }
++craft-csv = { path = "../craft-libs/crates/csv" }
++craft-docpath = { path = "../craft-libs/crates/docpath" }
++craft-docx = { path = "../craft-libs/crates/docx" }
++craft-drawingml = { path = "../craft-libs/crates/drawingml" }
++craft-font-catalog = { path = "../craft-libs/crates/font-catalog" }
++craft-fonts-build = { path = "../craft-libs/crates/fonts-build" }
++craft-i18n = { path = "../craft-libs/crates/i18n" }
++craft-image-codecs = { path = "../craft-libs/crates/image-codecs" }
++craft-jpeg = { path = "../craft-libs/crates/jpeg" }
++craft-jsonrpc = { path = "../craft-libs/crates/jsonrpc" }
++craft-keymap = { path = "../craft-libs/crates/keymap" }
++craft-markdown = { path = "../craft-libs/crates/markdown" }
++craft-mcp-server = { path = "../craft-libs/crates/mcp-server" }
++craft-menu = { path = "../craft-libs/crates/menu" }
++craft-mime = { path = "../craft-libs/crates/mime" }
++craft-nightly = { path = "../craft-libs/crates/nightly" }
++craft-opc = { path = "../craft-libs/crates/opc" }
++craft-pdf = { path = "../craft-libs/crates/pdf" }
++craft-pptx = { path = "../craft-libs/crates/pptx" }
++craft-prc = { path = "../craft-libs/crates/prc" }
++craft-print = { path = "../craft-libs/crates/print" }
++craft-quit = { path = "../craft-libs/crates/quit" }
++craft-rtf = { path = "../craft-libs/crates/rtf" }
++craft-tiff = { path = "../craft-libs/crates/tiff" }
++craft-ui = { path = "../craft-libs/crates/ui" }
++craft-update = { path = "../craft-libs/crates/update" }
++craft-wordmodel = { path = "../craft-libs/crates/wordmodel" }
++craft-xml = { path = "../craft-libs/crates/xml" }
++craft-zip = { path = "../craft-libs/crates/zip" }
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index c55664b5..723ffd17 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -235,6 +235,8 @@ pub const COMMANDS: &[CommandSpec] = &[
+     c("view.continuous", "Continuous scrolling", None, None, Document, "swap_vertical"),
+     c("view.page_gaps", "Show gaps between pages", None, None, Document, "swap_vertical"),
+     c("view.layout.cover", "Show cover page in two-page view", None, None, TwoPageView, "bookmark"),
++    // Right-to-left reading (#2339): the earlier page of each spread on the right; the file is unchanged.
++    c("view.layout.rtl", "Right-to-left page order", None, None, TwoPageView, "columns-2"),
+     // Acrobat's view modes, a page display and a zoom at once (the rail's Page display menu).
+     c("view.fit_width_scrolling", "Fit to width scrolling", None, None, Document, "swap_horizontal"),
+     c("view.fit_one_page", "Fit one full page", None, None, Document, "maximize_2"),
+diff --git a/crates/ui-egui/src/app/control.rs b/crates/ui-egui/src/app/control.rs
+index 14b99849..96faf036 100644
+--- a/crates/ui-egui/src/app/control.rs
++++ b/crates/ui-egui/src/app/control.rs
+@@ -244,6 +244,18 @@ impl PdfCraftApp {
+                 }
+                 v.view.cover = on;
+             }
++            // Right-to-left page order (#2339), as View ▸ Page display ▸ Right-to-left page order.
++            ("rtl", Some(v)) => {
++                let on = match value {
++                    "on" => true,
++                    "off" => false,
++                    _ => return Err("rtl must be on or off".into()),
++                };
++                if on && !v.cover_applies() {
++                    return Err("switch to two-page view first to read the pages right to left".into());
++                }
++                v.view.rtl = on;
++            }
+             ("default-layout", _) => {
+                 let (display, continuous) =
+                     canvas::parse_display_token(value).ok_or("default-layout must be single, continuous, two-up or two-page")?;
+@@ -537,6 +549,7 @@ impl PdfCraftApp {
+                     "continuous",
+                     "page-gaps",
+                     "cover",
++                    "rtl",
+                     "organize",
+                     "grid-zoom",
+                     "thumbnail-zoom",
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index ba01268f..4e59c593 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -66,6 +66,13 @@ impl PdfCraftApp {
+             }
+         }
+         let view = &mut self.views[index];
++        // A file bound on the right (`/ViewerPreferences /Direction /R2L`, ISO 32000-2 Table 147) reads its
++        // spreads right to left (#2339); the setting shows once the view is in two-page view. Reading
++        // direction is how the file is bound, not a zoom or layout, so Always use my default zoom and page
++        // layout keeps it.
++        if v.right_to_left {
++            view.view.rtl = true;
++        }
+         if !self.always_default_view {
+             match v.layout {
+                 // The view opened in Default page display already.
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 6249b11f..ea12d0ef 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -96,6 +96,8 @@ pub struct SavedDisplay {
+     pub continuous: bool,
+     /// Whether two-page spreads started with the first page alone.
+     pub cover: bool,
++    /// Whether two-page spreads put the earlier page on the right (#2339).
++    pub rtl: bool,
+     /// The fit the view had.
+     pub fit: Fit,
+     /// The zoom the view had (1.0 = 100%).
+diff --git a/crates/ui-egui/src/canvas/navigation.rs b/crates/ui-egui/src/canvas/navigation.rs
+index c14aa19a..0e3d0f66 100644
+--- a/crates/ui-egui/src/canvas/navigation.rs
++++ b/crates/ui-egui/src/canvas/navigation.rs
+@@ -314,10 +314,7 @@ impl DocView {
+             return;
+         }
+         let view = self.viewport_rect();
+-        let Some(page) = self.page_screen_rect(self.view.current) else { return };
+-        // The row the current page is in: the pages that share its height, a spread's two pages.
+-        let row =
+-            self.session.placed.iter().filter(|p| p.rect.min.y < page.max.y && p.rect.max.y > page.min.y).fold(page, |row, p| row.union(p.rect));
++        let Some(row) = self.current_row() else { return };
+         let line = f64::from(line);
+         match step {
+             NavMove::Up | NavMove::Down if !mods.lead => {
+@@ -329,19 +326,31 @@ impl DocView {
+                     self.view.offset.1 += if forward { line } else { -line };
+                 }
+             }
+-            NavMove::Back | NavMove::Forward => {
+-                let forward = step == NavMove::Forward;
+-                let at_edge = if forward { row.max.x <= view.max.x + EDGE } else { row.min.x >= view.min.x - EDGE };
+-                if mods.lead || at_edge {
+-                    self.step_page(forward);
+-                } else {
+-                    self.view.offset.0 += if forward { line } else { -line };
+-                }
+-            }
++            NavMove::Back | NavMove::Forward => self.side_arrow(step == NavMove::Forward, mods.lead, row, line),
+             _ => {}
+         }
+     }
+ 
++    /// Left (`right` false) or Right: scroll a key line that way while the current row has more to show there, else
++    /// turn the way the pages run: in right-to-left two-page view ([`Self::reads_right_to_left`], #2339) the next
++    /// spread is to the left, so Left turns forward. With `lead` (Ctrl, Cmd) it is Next page (Right) or Previous page
++    /// at once, in document order. `row` is the current row on screen.
++    fn side_arrow(&mut self, right: bool, lead: bool, row: egui::Rect, line: f64) {
++        if lead {
++            self.step_page(right);
++        } else if row_at_side_edge(row, self.viewport_rect(), right) {
++            self.step_page(right != self.reads_right_to_left());
++        } else {
++            self.view.offset.0 += if right { line } else { -line };
++        }
++    }
++
++    /// The row the current page is in on screen: the pages that share its height, a spread's two pages.
++    fn current_row(&self) -> Option<egui::Rect> {
++        let page = self.page_screen_rect(self.view.current)?;
++        Some(self.session.placed.iter().filter(|p| p.rect.min.y < page.max.y && p.rect.max.y > page.min.y).fold(page, |row, p| row.union(p.rect)))
++    }
++
+     /// Page-editor focus and drafts belong to a document, even while another tab is active.
+     pub(crate) fn page_input_id(&self) -> egui::Id {
+         egui::Id::unique(("page-input", self.id.0))
+@@ -435,6 +444,12 @@ pub(crate) fn resolve_typed(typed: &str, labels: &[String], count: usize) -> Typ
+     number.map_or(Typed::Unknown, |n| Typed::Page(n.clamp(1, count) - 1))
+ }
+ 
++/// Whether `row` on screen shows its edge to the right (`right`) or left in `view`: an arrow that way turns.
++fn row_at_side_edge(row: egui::Rect, view: egui::Rect, right: bool) -> bool {
++    const EDGE: f32 = 0.5;
++    if right { row.max.x <= view.max.x + EDGE } else { row.min.x >= view.min.x - EDGE }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/ui-egui/src/canvas/zoom.rs b/crates/ui-egui/src/canvas/zoom.rs
+index bc985a67..5c8d7e00 100644
+--- a/crates/ui-egui/src/canvas/zoom.rs
++++ b/crates/ui-egui/src/canvas/zoom.rs
+@@ -23,6 +23,7 @@ impl DocView {
+             display: self.view.display,
+             continuous: self.view.continuous,
+             cover: self.view.cover,
++            rtl: self.view.rtl,
+             fit: self.view.fit,
+             zoom: self.view.zoom,
+         });
+@@ -58,6 +59,7 @@ impl DocView {
+         self.view.display = saved.display;
+         self.view.continuous = saved.continuous;
+         self.view.cover = saved.cover;
++        self.view.rtl = saved.rtl;
+         self.view.fit = saved.fit;
+         self.view.zoom = saved.zoom;
+         if filled {
+@@ -88,6 +90,7 @@ impl DocView {
+             display: self.view.display,
+             continuous: self.view.continuous,
+             cover: self.view.cover,
++            rtl: self.view.rtl,
+             fit: self.view.fit,
+             zoom: self.view.zoom,
+         })
+@@ -125,6 +128,12 @@ impl DocView {
+         self.view.display == PageDisplay::TwoUp
+     }
+ 
++    /// Whether the view lays two-page spreads right to left (#2339): the setting is on and the view shows spreads.
++    /// The next page or spread is then the one to the left.
++    pub fn reads_right_to_left(&self) -> bool {
++        self.view.rtl && self.cover_applies()
++    }
++
+     /// The page (or spread) the view shows first, as `FitWindow` sizes the window to it
+     /// ([`crate::viewer_prefs::window_commands`]). `None` when there is no such page.
+     ///
+@@ -136,6 +145,7 @@ impl DocView {
+         let options = LayoutOptions {
+             display: self.view.display,
+             cover: self.view.cover,
++            rtl: self.view.rtl,
+             continuous: self.view.continuous,
+             page_gaps: self.view.page_gaps,
+             ..LayoutOptions::ACROBAT
+diff --git a/crates/ui-egui/src/chrome/view_rail.rs b/crates/ui-egui/src/chrome/view_rail.rs
+index dfc9dd39..edc100fa 100644
+--- a/crates/ui-egui/src/chrome/view_rail.rs
++++ b/crates/ui-egui/src/chrome/view_rail.rs
+@@ -131,6 +131,7 @@ fn controls(app: &mut PdfCraftApp, ui: &mut Ui, top: bool) {
+             "view.continuous",
+             "view.page_gaps",
+             "view.layout.cover",
++            "view.layout.rtl",
+             "view.fit_width_scrolling",
+             "view.fit_one_page",
+             "view.zoom.actual_size",
+diff --git a/crates/ui-egui/src/commands.rs b/crates/ui-egui/src/commands.rs
+index 153551b0..522f8e69 100644
+--- a/crates/ui-egui/src/commands.rs
++++ b/crates/ui-egui/src/commands.rs
+@@ -469,6 +469,9 @@ impl PdfCraftApp {
+                 _ => crate::copy_refused().to_string(),
+             },
+             commands::Needs::Printing if self.active.is_some() => crate::print_refused().to_string(),
++            commands::Needs::TwoPageView if self.active.is_some() && spec.id == "view.layout.rtl" => {
++                tl!("Switch to two-page view first to read the pages right to left").to_string()
++            }
+             commands::Needs::TwoPageView if self.active.is_some() => tl!("Switch to two-page view first to show the cover page").to_string(),
+             commands::Needs::Document if self.active.is_some() && spec.id == "view.previous_view" => tl!("No previous view").to_string(),
+             commands::Needs::Document if self.active.is_some() && spec.id == "view.next_view" => tl!("No next view").to_string(),
+@@ -684,6 +687,13 @@ impl PdfCraftApp {
+                     v.view.go_to(v.current());
+                 }
+             }
++            // Right-to-left page order (#2339): a view setting; the file is unchanged.
++            "view.layout.rtl" => {
++                if let Some(v) = active.and_then(|i| self.views.get_mut(i)) {
++                    v.view.rtl = !v.view.rtl;
++                    v.view.go_to(v.current());
++                }
++            }
+             "view.fit_width_scrolling" | "view.fit_one_page" => {
+                 use crate::canvas::Fit;
+                 // Fit one full page shows a single page on its own; fit width scrolls it.
+diff --git a/crates/ui-egui/src/commands/catalog.rs b/crates/ui-egui/src/commands/catalog.rs
+index 358b1298..bafdd624 100644
+--- a/crates/ui-egui/src/commands/catalog.rs
++++ b/crates/ui-egui/src/commands/catalog.rs
+@@ -59,6 +59,7 @@ fn kind_of(id: &str) -> CommandKind {
+         "view.continuous"
+         | "view.page_gaps"
+         | "view.layout.cover"
++        | "view.layout.rtl"
+         | "view.full_screen"
+         | "view.full_screen_with_menu_bar"
+         | "view.read_mode"
+@@ -274,6 +275,7 @@ fn checked(app: &PdfCraftApp, command: &CommandRef) -> Option<bool> {
+         "view.continuous" => view.is_some_and(|v| v.continuous),
+         "view.page_gaps" => view.is_some_and(|v| v.page_gaps),
+         "view.layout.cover" => view.is_some_and(|v| v.cover),
++        "view.layout.rtl" => view.is_some_and(|v| v.rtl),
+         "view.full_screen" => app.full_screen(),
+         "view.full_screen_with_menu_bar" => app.screen_mode == craft::ui::shell::ScreenMode::FullScreenWithMenuBar,
+         "view.read_mode" => app.mode == Mode::Read,
+diff --git a/crates/ui-egui/src/control/host.rs b/crates/ui-egui/src/control/host.rs
+index 7eadaa32..da4d181c 100644
+--- a/crates/ui-egui/src/control/host.rs
++++ b/crates/ui-egui/src/control/host.rs
+@@ -78,6 +78,8 @@ impl crate::PdfCraftApp {
+                 "layout": format!("{:?}", v.view.display),
+                 "continuous": v.view.continuous,
+                 "page_gaps": v.view.page_gaps,
++                // Right-to-left page order (#2339), the setting as set; it shows in two-page view.
++                "rtl": v.view.rtl,
+                 "organize": v.organize,
+                 "grid_zoom": self.organize_zoom,
+                 "thumbnail_zoom": v.thumbnail_zoom(),
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 77787542..fc14c57b 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -164,6 +164,7 @@ const DISPLAY: &[&str] = &[
+     "view.continuous",
+     "view.page_gaps",
+     "view.layout.cover",
++    "view.layout.rtl",
+     SEP,
+     "view.fit_width_scrolling",
+     "view.fit_one_page",
+diff --git a/crates/ui-egui/src/persist/last_view.rs b/crates/ui-egui/src/persist/last_view.rs
+index 460e5c49..9b9bedff 100644
+--- a/crates/ui-egui/src/persist/last_view.rs
++++ b/crates/ui-egui/src/persist/last_view.rs
+@@ -1,5 +1,5 @@
+ //! Restore last view settings when reopening documents (Acrobat's Preferences ▸ Documents
+-//! option; #1767): the page, zoom and page display (with the two-page cover setting) a file was
++//! option; #1767): the page, zoom and page display (with the two-page cover and right-to-left settings) a file was
+ //! last shown with, remembered by its path when its tab is closed or settings are saved, and
+ //! applied when the file is opened again. Desktop only: a document without a file has nothing to be found by.
+ 
+@@ -25,6 +25,10 @@ pub struct LastView {
+     pub display: String,
+     /// Whether two-page view showed a cover page (the first page on its own).
+     pub cover: bool,
++    /// Whether two-page view put the earlier page of each spread on the right (#2339). `None` for
++    /// an entry written before the setting existed: it then leaves the file's own direction
++    /// (`/ViewerPreferences /Direction`) in place instead of turning it off.
++    pub rtl: Option<bool>,
+ }
+ 
+ /// As `last_session` keys files (and the web has no paths to remember).
+@@ -62,6 +66,7 @@ impl PdfCraftApp {
+             zoom: zoom_text(shown.fit, shown.zoom),
+             display: canvas::display_token(shown.display, shown.continuous).to_string(),
+             cover: shown.cover,
++            rtl: Some(shown.rtl),
+         })
+     }
+ 
+@@ -100,7 +105,8 @@ impl PdfCraftApp {
+                 let display = e["display"].as_str().filter(|d| canvas::parse_display_token(d).is_some())?.to_string();
+                 let page = usize::try_from(e["page"].as_u64().unwrap_or(0)).unwrap_or(0);
+                 let cover = e["cover"].as_bool().unwrap_or(false);
+-                Some(LastView { path, page, zoom, display, cover })
++                let rtl = e["rtl"].as_bool();
++                Some(LastView { path, page, zoom, display, cover, rtl })
+             })
+             .collect();
+     }
+@@ -124,6 +130,9 @@ impl PdfCraftApp {
+                 view.view.continuous = continuous;
+             }
+             view.view.cover = last.cover;
++            if let Some(rtl) = last.rtl {
++                view.view.rtl = rtl;
++            }
+             if let Some(defaults) = ViewDefaults::default().with_zoom(&last.zoom) {
+                 match defaults.fit {
+                     canvas::Fit::None => {
+diff --git a/crates/ui-egui/tests/it/commands.rs b/crates/ui-egui/tests/it/commands.rs
+index d143341a..dd5c7748 100644
+--- a/crates/ui-egui/tests/it/commands.rs
++++ b/crates/ui-egui/tests/it/commands.rs
+@@ -224,8 +224,8 @@ fn every_registered_command_is_implemented() {
+             let p = pdfcraft_engine::Protection { open_password: Some("pw".into()), ..Default::default() };
+             app.apply_edit(&egui::Context::default(), pdfcraft_engine::Edit::Protect(p));
+         }
+-        // The cover toggle needs two-page view first (it is disabled elsewhere).
+-        if spec.id == "view.layout.cover" {
++        // The cover and right-to-left toggles need two-page view first (they are disabled elsewhere).
++        if matches!(spec.id, "view.layout.cover" | "view.layout.rtl") {
+             app.set_option(&egui::Context::default(), "layout", "two-up").unwrap();
+         }
+         // History commands need a real jump (and Back first to make Forward available).
+diff --git a/crates/ui-egui/tests/it/document_links.rs b/crates/ui-egui/tests/it/document_links.rs
+index a8f838d9..5bf48add 100644
+--- a/crates/ui-egui/tests/it/document_links.rs
++++ b/crates/ui-egui/tests/it/document_links.rs
+@@ -399,6 +399,30 @@ fn the_arrows_still_move_the_page_from_a_tabbed_link() {
+     assert!(h.state().views[0].current() > page, "Right turns to the next page");
+ }
+ 
++/// In right-to-left two-page view (#2339) the arrows from a tabbed link turn the way the spreads
++/// run: Left forward to the next spread, Right back.
++#[test]
++fn the_arrows_from_a_tabbed_link_turn_right_to_left_spreads() {
++    let _gpu = gpu();
++    let mut h = harness_with(linked_pages(6, None));
++    for (name, value) in [("layout", "two-page"), ("rtl", "on")] {
++        h.state_mut().set_option(&egui::Context::default(), name, value).unwrap();
++    }
++    h.run_steps(8);
++    click_link_at(&mut h, 390.0);
++    assert_eq!(h.state().pending_link, None, "the click missed the link");
++    h.key_press(egui::Key::Tab);
++    h.run_steps(3);
++    let first = h.state().views[0].current();
++    h.key_press(egui::Key::ArrowLeft);
++    h.run_steps(3);
++    let next = h.state().views[0].current();
++    assert!(next > first, "Left turns forward from page {first}, to {next}");
++    h.key_press(egui::Key::ArrowRight);
++    h.run_steps(3);
++    assert!(h.state().views[0].current() < next, "Right turns back");
++}
++
+ #[cfg(not(target_arch = "wasm32"))]
+ #[test]
+ fn a_local_gotor_link_opens_in_a_tab_and_applies_its_destination() {
+diff --git a/crates/ui-egui/tests/it/ui.rs b/crates/ui-egui/tests/it/ui.rs
+index 83c9a9a9..a58a3e52 100644
+--- a/crates/ui-egui/tests/it/ui.rs
++++ b/crates/ui-egui/tests/it/ui.rs
+@@ -3198,6 +3198,7 @@ fn a_file_opened_again_shows_its_last_view() {
+         view.view.display = PageDisplay::TwoUp;
+         view.view.continuous = false;
+         view.view.cover = true;
++        view.view.rtl = true;
+         let now = view.current();
+         view.view.go_to(now);
+         view.go_to_page(2);
+@@ -3215,8 +3216,8 @@ fn a_file_opened_again_shows_its_last_view() {
+         });
+         let v = &h.state().views[0];
+         assert_eq!(
+-            (v.current(), v.fit(), v.zoom(), v.view.display, v.view.continuous, v.view.cover),
+-            (2, Fit::None, 0.5, PageDisplay::TwoUp, false, true),
++            (v.current(), v.fit(), v.zoom(), v.view.display, v.view.continuous, v.view.cover, v.view.rtl),
++            (2, Fit::None, 0.5, PageDisplay::TwoUp, false, true, true),
+             "{label}"
+         );
+     }
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 515b4aea..f244f952 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -3341,3 +3341,152 @@ fn full_screen_esc_closes_typed_find_before_exiting() {
+     h.run_steps(3);
+     assert!(!h.state().full_screen());
+ }
++
++/// [`PAGES`] bound on the right (`/ViewerPreferences /Direction /R2L`) and opening in two-page view.
++const RIGHT_BOUND: &[u8] = b"%PDF-1.7
++1 0 obj << /Type /Catalog /Pages 2 0 R /PageLayout /TwoPageLeft /ViewerPreferences << /Direction /R2L >> >> endobj
++2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >> endobj
++3 0 obj << /Type /Page /Parent 2 0 R >> endobj
++4 0 obj << /Type /Page /Parent 2 0 R >> endobj
++5 0 obj << /Type /Page /Parent 2 0 R >> endobj
++trailer << /Root 1 0 R >>
++%%EOF";
++
++/// Right-to-left page order (#2339) is a view setting: in two-page view the earlier page of each spread moves to the
++/// right, and the document is not changed.
++#[test]
++fn right_to_left_page_order_puts_the_earlier_page_on_the_right() {
++    let mut h = harness(&[("layout", "two-page"), ("zoom", "50")]);
++    let (one, two) = (rect(&h, 0).expect("page 1 on screen"), rect(&h, 1).expect("page 2 on screen"));
++    assert!(one.right() <= two.left(), "left to right by default: {one:?} {two:?}");
++    assert!(h.execute("view.layout.rtl"));
++    h.run_steps(4);
++    assert!(h.state().views[0].view.rtl, "the toggle flips the setting");
++    let (one, two) = (rect(&h, 0).expect("page 1 on screen"), rect(&h, 1).expect("page 2 on screen"));
++    assert!(two.right() <= one.left(), "page 2 is left of page 1: {one:?} {two:?}");
++    assert!((one.top() - two.top()).abs() < 1.0, "the spread stays one row");
++    let id = h.state().views[0].id;
++    assert!(!h.state().session.get(id).expect("open").dirty, "reading order does not change the file");
++    // Outside two-page view there is no spread to order: the command is disabled.
++    h.set_option("layout", "single").unwrap();
++    h.run_steps(2);
++    assert!(!h.execute("view.layout.rtl"));
++}
++
++/// With right-to-left spreads the next spread is to the left: Left turns forward and Right back, as the page view's
++/// own arrows turn, with no Previous view entry, while Page Down, Page Up and Next page and Previous page (Ctrl or Cmd
++/// with Right and Left) keep document order.
++#[test]
++fn left_arrow_turns_forward_in_right_to_left_spreads() {
++    let mut h = harness(&[("layout", "two-page"), ("zoom", "50"), ("rtl", "on")]);
++    let press = |h: &mut Harness<'static, PdfCraftApp>, mods, key| {
++        h.key_press_modifiers(mods, key);
++        h.run_steps(4);
++        h.state().views[0].current()
++    };
++    let history = |h: &Harness<'static, PdfCraftApp>| (h.state().views[0].back.clone(), h.state().views[0].forward.clone());
++    let before = history(&h);
++    let pages: Vec<usize> = [Key::ArrowLeft, Key::ArrowRight].map(|k| press(&mut h, Modifiers::NONE, k)).into();
++    assert_eq!(pages, [2, 0], "spreads 1–2 and 3: Left forward, Right back");
++    assert_eq!(history(&h), before, "an arrow's turn is not a jump to remember");
++    let pages: Vec<usize> = [Key::PageDown, Key::PageUp].map(|k| press(&mut h, Modifiers::NONE, k)).into();
++    assert_eq!(pages, [2, 0], "Page Down forward, Page Up back");
++    let pages: Vec<usize> = [Key::ArrowRight, Key::ArrowLeft].map(|k| press(&mut h, Modifiers::COMMAND, k)).into();
++    assert_eq!(pages, [2, 0], "Next page and Previous page keep document order");
++    // Left to right again, Right is forward.
++    h.set_option("rtl", "off").unwrap();
++    h.run_steps(4);
++    assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowRight), 2);
++}
++
++/// Five pages of [`PAGES`]' size in two-page view, right to left: spreads (1, 2), (3, 4) and 5.
++const FIVE_PAGES: &[u8] = b"%PDF-1.7
++1 0 obj << /Type /Catalog /Pages 2 0 R /PageLayout /TwoPageLeft >> endobj
++2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 /MediaBox [0 0 300 400] >> endobj
++3 0 obj << /Type /Page /Parent 2 0 R >> endobj
++4 0 obj << /Type /Page /Parent 2 0 R >> endobj
++5 0 obj << /Type /Page /Parent 2 0 R >> endobj
++6 0 obj << /Type /Page /Parent 2 0 R >> endobj
++7 0 obj << /Type /Page /Parent 2 0 R >> endobj
++trailer << /Root 1 0 R >>
++%%EOF";
++
++/// Zoomed in past the window, a right-to-left arrow's turn starts the new spread at the edge the reader comes from:
++/// Left lands on the spread's right page, the earlier one, so the next Left scrolls across instead of turning again.
++#[test]
++fn right_to_left_arrow_turn_starts_a_wide_spread_at_the_readers_edge() {
++    let mut h = harness(&[]);
++    let ctx_h = h.ctx.clone();
++    h.state_mut().open_bytes(&ctx_h, "five.pdf", None, FIVE_PAGES.to_vec()).expect("opens");
++    h.run_steps(8);
++    let at = h.state().active.expect("the new tab is active");
++    h.set_option("zoom", "300").unwrap();
++    h.set_option("rtl", "on").unwrap();
++    h.run_steps(8);
++    let press = |h: &mut Harness<'static, PdfCraftApp>, key| {
++        h.key_press(key);
++        h.run_steps(4);
++        h.state().views[at].current()
++    };
++    let view = h.state().views[at].viewport_rect();
++    let spread = h.state().views[at].page_screen_rect(0).expect("page 1 on screen");
++    assert!(2.0 * spread.width() > view.width(), "the spread is wider than the window: {spread:?} {view:?}");
++    let mut presses = 0;
++    while press(&mut h, Key::ArrowLeft) == 0 {
++        presses += 1;
++        assert!(presses < 50, "Left never turned to the second spread");
++    }
++    assert_eq!(h.state().views[at].current(), 2);
++    let view = h.state().views[at].viewport_rect();
++    let right_page = h.state().views[at].page_screen_rect(2).expect("page 3, the spread's right page, on screen");
++    assert!(right_page.right() <= view.right() && right_page.right() > view.center().x, "lands at the right edge: {right_page:?} {view:?}");
++    assert_eq!(press(&mut h, Key::ArrowLeft), 2, "the next Left scrolls across the spread");
++    // Back with Right lands at the spread's left edge, so the next Right scrolls across too.
++    while press(&mut h, Key::ArrowLeft) == 2 {
++        presses += 1;
++        assert!(presses < 100, "Left never turned to the last page");
++    }
++    while press(&mut h, Key::ArrowRight) == 4 {
++        presses += 1;
++        assert!(presses < 150, "Right never turned back to the second spread");
++    }
++    assert_eq!(h.state().views[at].current(), 2);
++    let view = h.state().views[at].viewport_rect();
++    let left_page = h.state().views[at].page_screen_rect(3).expect("page 4, the spread's left page, on screen");
++    assert!(left_page.left() >= view.left() && left_page.left() < view.center().x, "lands at the left edge: {left_page:?} {view:?}");
++    assert_eq!(press(&mut h, Key::ArrowRight), 2, "the next Right scrolls across the spread");
++}
++
++/// A file bound on the right opens with its spreads right to left.
++#[test]
++fn a_right_bound_file_opens_with_right_to_left_spreads() {
++    let mut h = harness(&[]);
++    let ctx_h = h.ctx.clone();
++    h.state_mut().open_bytes(&ctx_h, "right.pdf", None, RIGHT_BOUND.to_vec()).expect("opens");
++    h.run_steps(8);
++    let at = h.state().active.expect("the new tab is active");
++    let v = &h.state().views[at];
++    assert_eq!(v.view.display, pdfcraft_ui_egui::canvas::PageDisplay::TwoUp);
++    assert!(v.view.rtl, "/Direction /R2L opens right to left");
++    let (one, two) = (v.page_screen_rect(0).expect("page 1 on screen"), v.page_screen_rect(1).expect("page 2 on screen"));
++    assert!(two.right() <= one.left(), "page 2 is left of page 1: {one:?} {two:?}");
++    // The other tab, bound on the left, keeps left to right.
++    assert!(!h.state().views[0].view.rtl);
++}
++
++/// The UI control channel sets the order as the command does, and refuses it outside two-page view.
++#[test]
++fn rtl_option_sets_the_page_order_in_two_page_view_only() {
++    let mut h = harness(&[]);
++    assert!(h.set_option("rtl", "on").is_err(), "rtl needs two-page view first");
++    assert!(!h.state().views[0].view.rtl);
++    h.set_option("layout", "two-page").unwrap();
++    assert!(h.set_option("rtl", "maybe").is_err());
++    h.set_option("rtl", "on").unwrap();
++    assert!(h.state().views[0].view.rtl);
++    h.set_option("rtl", "off").unwrap();
++    assert!(!h.state().views[0].view.rtl);
++    let mut app = crate::control::new_app();
++    let err = app.set_option(&egui::Context::default(), "rtl", "on").unwrap_err();
++    assert!(err.contains("needs an open document"), "rtl needs an open document, not {err:?}");
++}
+diff --git a/crates/ui-egui/tests/it/viewer_prefs.rs b/crates/ui-egui/tests/it/viewer_prefs.rs
+index d7e93ca5..b492bc06 100644
+--- a/crates/ui-egui/tests/it/viewer_prefs.rs
++++ b/crates/ui-egui/tests/it/viewer_prefs.rs
+@@ -258,6 +258,37 @@ fn a_remembered_zoom_wins_over_the_layouts_fit_page() {
+     assert_eq!((v.fit(), v.zoom(), v.current()), (Fit::None, 0.625, 1));
+ }
+ 
++/// #2339: a view remembered before the right-to-left setting existed says nothing about it, so a
++/// file bound on the right still opens right to left; a remembered choice still wins.
++#[test]
++fn a_view_remembered_without_the_order_keeps_a_right_bound_files_order() {
++    let path = std::env::temp_dir().join(format!("pdfcraft-viewer-prefs-rtl-{}.pdf", std::process::id())).to_string_lossy().into_owned();
++    let json_path = serde_json::to_string(&path).unwrap();
++    let bound_right = "/PageLayout /TwoPageLeft /ViewerPreferences << /Direction /R2L >>";
++    let open = |entry: &str| {
++        let mut app = crate::control::new_app();
++        app.apply_settings(&pdfcraft_ui_egui::settings::import_json(&format!(r#"{{"last_views": [{{"path": {json_path}, {entry}}}]}}"#)).0);
++        app.open_bytes(&egui::Context::default(), "x.pdf", Some(path.clone()), fixture(bound_right)).unwrap();
++        app.views[0].view.rtl
++    };
++    assert!(open(r#""page": 1, "zoom": "fit-page", "display": "two-up""#), "an older entry keeps the file's order");
++    assert!(!open(r#""page": 1, "zoom": "fit-page", "display": "two-up", "rtl": false"#), "a remembered choice wins");
++}
++
++/// #2339: Always use my default zoom and page layout keeps the user's layout, not the way the
++/// file is bound, so a file bound on the right still reads its spreads right to left.
++#[test]
++fn always_default_view_keeps_a_right_bound_files_order() {
++    let mut app = crate::control::new_app();
++    app.always_default_view = true;
++    app.view_defaults.display = craft::pages::PageDisplay::TwoUp;
++    let bound_right = "/PageLayout /SinglePage /ViewerPreferences << /Direction /R2L >>";
++    app.open_bytes(&egui::Context::default(), "x.pdf", None, fixture(bound_right)).unwrap();
++    let v = &app.views[0];
++    assert_eq!(v.view.display, craft::pages::PageDisplay::TwoUp, "the default layout wins over the file's");
++    assert!(v.view.rtl, "the file's reading direction is kept");
++}
++
+ #[test]
+ fn always_default_view_wins_over_a_remembered_view() {
+     let path = std::env::temp_dir().join(format!("pdfcraft-viewer-prefs-always-default-{}.pdf", std::process::id())).to_string_lossy().into_owned();
+diff --git a/docs/page-display.md b/docs/page-display.md
+index fa2c7f1a..db6d4f9b 100644
+--- a/docs/page-display.md
++++ b/docs/page-display.md
+@@ -1,6 +1,9 @@
+-# Continuous page display
++# Page display
+ 
+-> **Last updated:** 2026-10-18 · Viewer: optional page gaps.
++> **Last updated:** 2026-12-23 · Viewer: right-to-left page order.
++
++How pages are laid out in the viewer: a continuous strip without gaps between pages, and
++two-page spreads read right to left for books bound on the right.
+ 
+ To read pages as a continuous strip, open **View → Page display**, choose **Single page**,
+ turn **Continuous scrolling** on, and turn **Show gaps between pages** off. The Page display
+@@ -30,3 +33,20 @@ Revision history: 2026-10-17 — added local gapless-display controls and docume
+ 
+ In a side-by-side comparison, the gap setting applies to both panes. Changing it in
+ Organize Pages keeps your document scroll position when you return to the viewer.
++
++## Right-to-left page order
++
++For books bound on the right, turn on **View → Page display → Right-to-left page order** in
++two-page view (also on the rail's Page display button and in the command palette). The earlier
++page of each spread moves to the right, the mirror image of left to right. With **Show cover
++page in two-page view** on, the cover sits alone on the left of the centre line; a last page on
++its own is centred, as it is left to right. Left then turns to the next spread and Right to the
++previous one (zoomed in past the window, an arrow scrolls across the spread first, and a turn
++starts the new spread at the edge the arrow came from); Page Up, Page Down, Home and End keep
++document order, and so do Next page and Previous page (Ctrl or Cmd with Right and Left). It is
++a view setting and does not change the PDF. A file whose viewer preferences say it is bound on
++the right (`/Direction /R2L`) opens with it on, also with **Always use my default zoom and page
++layout** on. The UI control channel accepts `set key=rtl value=on` (two-page view only), and
++`state` reports `active.rtl`.
++
++Revision history: 2026-12-23 — added right-to-left page order and documentation.
+diff --git a/parity/acrobat-features.toml b/parity/acrobat-features.toml
+index 810c22c2..cb8ee0ad 100644
+--- a/parity/acrobat-features.toml
++++ b/parity/acrobat-features.toml
+@@ -928,6 +928,18 @@ tools = []
+ evidence = ["crates/ui-egui/tests/it/viewer.rs::layouts_fit_height_labels_and_system_theme", "crates/ui-egui/tests/it/view.rs::page_display_commands_switch_layouts", "crates/ui-egui/tests/it/viewer.rs::page_down_steps_every_spread_when_several_fit_on_screen"]
+ notes = "View ▸ Page display, the rail's Page display button or the palette; disabled outside two-page view; next / previous page step one spread at a time even when several spreads fit on screen"
+ 
++[[feature]]
++id = "view.right-to-left-spreads"
++title = "Right-to-left page order in two-page view"
++area = "B"
++tier = "P2"
++milestone = "M3"
++status = "shipped"
++commands = ["view.layout.rtl"]
++tools = []
++evidence = ["crates/ui-egui/tests/it/view.rs::right_to_left_page_order_puts_the_earlier_page_on_the_right", "crates/ui-egui/tests/it/view.rs::left_arrow_turns_forward_in_right_to_left_spreads", "crates/ui-egui/tests/it/view.rs::a_right_bound_file_opens_with_right_to_left_spreads", "crates/ui-egui/tests/it/view.rs::rtl_option_sets_the_page_order_in_two_page_view_only", "crates/ui-egui/tests/it/ui.rs::a_file_opened_again_shows_its_last_view"]
++notes = "Issue #2339. View ▸ Page display ▸ Right-to-left page order (also the rail's Page display button and the palette) puts the earlier page of each two-page spread on the right, the mirror image of left to right: with the cover page on, the cover sits alone on the left; an odd last page is centred, as left to right; disabled outside two-page view. A view setting: the file is not changed. Left turns to the next spread and Right to the previous one, also in full screen; Page Up, Page Down, Home and End keep document order, and so do the Next page and Previous page commands (Ctrl or Cmd with the arrows). A file bound on the right (/ViewerPreferences /Direction /R2L, doc_initial_view binding right) opens with it on, and the last view remembered for a file keeps it. Also through the UI control channel (`rtl`, reported as active.rtl); see docs/page-display.md. No automation tool: it is a view setting, not a document change."
++
+ [[feature]]
+ id = "view.page-gaps"
+ title = "Show or hide gaps between pages"

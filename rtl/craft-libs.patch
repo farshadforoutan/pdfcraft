@@ -1,0 +1,936 @@
+diff --git a/crates/pages/src/layout.rs b/crates/pages/src/layout.rs
+index 1189ba99fc..dde874f7a3 100644
+--- a/crates/pages/src/layout.rs
++++ b/crates/pages/src/layout.rs
+@@ -93,7 +93,9 @@ pub enum Fit {
+ pub struct LayoutOptions {
+     #[allow(missing_docs)]
+     pub display: PageDisplay,
+-    /// [`PageDisplay::TwoUp`]: the first page alone, as a cover.
++    /// [`PageDisplay::TwoUp`]: the first page alone, as a cover. It takes the slot of a spread's
++    /// second page, and the content is at least two cover widths and a gap wide, so the cover
++    /// keeps its side of the centre line however wide it is.
+     pub cover: bool,
+     /// Every page scrolls past; off shows one row (a page or a spread) at a time ([`shown_row`]).
+     pub continuous: bool,
+@@ -105,15 +107,22 @@ pub struct LayoutOptions {
+     pub markup: f64,
+     /// [`PageDisplay::Columns`]: at least this many pages across.
+     pub min_columns: usize,
++    /// Right-to-left reading order. [`PageDisplay::Columns`]: rows run right to left (the first
++    /// page in the right-hand slot, and a short last row sits under it). [`PageDisplay::TwoUp`]:
++    /// the mirror image of left to right: the earlier page of each spread sits on the right, the
++    /// cover sits alone left of the centre line, and a page left alone at the end is centred, as
++    /// it is left to right; so is the only page without a cover, while with one the only page is
++    /// the cover and keeps its slot.
++    pub rtl: bool,
+ }
+ 
+ impl LayoutOptions {
+     /// PdfCraft's: single page, continuous, page gaps.
+     pub const ACROBAT: LayoutOptions =
+-        LayoutOptions { display: PageDisplay::Single, cover: false, continuous: true, page_gaps: true, markup: 0.0, min_columns: 1 };
++        LayoutOptions { display: PageDisplay::Single, cover: false, continuous: true, page_gaps: true, markup: 0.0, min_columns: 1, rtl: false };
+     /// WordCraft's: as many across as fit, continuous, page gaps.
+     pub const WORD: LayoutOptions =
+-        LayoutOptions { display: PageDisplay::Columns, cover: false, continuous: true, page_gaps: true, markup: 0.0, min_columns: 1 };
++        LayoutOptions { display: PageDisplay::Columns, cover: false, continuous: true, page_gaps: true, markup: 0.0, min_columns: 1, rtl: false };
+ }
+ 
+ /// The spacing of a page layout: screen points, except [`white_space_pad`](Self::white_space_pad),
+@@ -158,8 +167,12 @@ pub struct PagedLayout {
+ ///   left, `gap` below the one before (none with [`page_gaps`](LayoutOptions::page_gaps) off),
+ ///   from `margin` at the top.
+ /// - [`PageDisplay::TwoUp`]: pages in pairs, each pair centred and a shorter page centred vertically
+-///   on the taller one; with a cover the first
+-///   page sits alone right of the centre line.
++///   on the taller one; with a cover the first page sits alone right of the centre line (the
++///   content is at least two cover widths and a gap wide, so it stays clear of the line and
++///   inside), and a page alone at the end, or the only page without a cover, is centred. With
++///   [`rtl`](LayoutOptions::rtl) the rows are the mirror image: the earlier page of a pair sits on
++///   the right and the cover alone left of the centre line; a page alone at the end stays centred,
++///   and the only page, when it is the cover, keeps the cover's slot.
+ /// - [`PageDisplay::Columns`]: rows of as many slots as fit (`(width - gap) / (slot + gap)`,
+ ///   at least `min_columns`, at most the page count), each slot as wide as the widest page plus
+ ///   the markup area; a narrower page is centred in its slot, keeping its markup area beside it.
+@@ -203,14 +216,33 @@ pub fn place_pages(sizes: &[Size], scale: f64, viewport: Size, options: &LayoutO
+                 _ => shown.chunks(2).collect(),
+             };
+             let row_width = |row: &[Size]| row.iter().map(|s| s.width).sum::<f64>() + gap * (row.len() as f64 - 1.0);
+-            content_w = (rows.iter().map(|r| row_width(r)).fold(0.0, f64::max) + 2.0 * spacing.side).max(vw);
++            // A cover takes one slot of a spread, so the content has room for two of them about the centre line: a
++            // cover wider than half the widest spread, or the only page, stays on its side of the line and inside.
++            let cover_pair = if options.cover { shown.first().map_or(0.0, |cover| 2.0 * cover.width + gap) } else { 0.0 };
++            content_w = (rows.iter().map(|r| row_width(r)).fold(cover_pair, f64::max) + 2.0 * spacing.side).max(vw);
+             for (index, row) in rows.into_iter().enumerate() {
+                 let row_h = row.iter().map(|s| s.height).fold(0.0, f64::max);
+                 let mut x = if options.cover && index == 0 {
+-                    (content_w / 2.0 + gap / 2.0).max(spacing.side)
++                    // The cover sits alone in the slot the second page of a spread takes: right of
++                    // the centre line, or left of it in right-to-left order.
++                    if options.rtl {
++                        (content_w / 2.0 - gap / 2.0 - row_width(row)).max(spacing.side)
++                    } else {
++                        (content_w / 2.0 + gap / 2.0).max(spacing.side)
++                    }
+                 } else {
+                     ((content_w - row_width(row)) / 2.0).max(spacing.side)
+                 };
++                if let [first, second] = row
++                    && options.rtl
++                {
++                    // The earlier page is the one a right-to-left reader meets first, so it
++                    // sits on the right. Widths can differ, so this is not a swap of origins.
++                    rects.push(Rect::from_origin_size(Point::new(x + second.width + gap, y + (row_h - first.height) / 2.0), *first));
++                    rects.push(Rect::from_origin_size(Point::new(x, y + (row_h - second.height) / 2.0), *second));
++                    y += row_h + gap;
++                    continue;
++                }
+                 for size in row {
+                     rects.push(Rect::from_origin_size(Point::new(x, y + (row_h - size.height) / 2.0), *size));
+                     x += size.width + gap;
+@@ -229,8 +261,10 @@ pub fn place_pages(sizes: &[Size], scale: f64, viewport: Size, options: &LayoutO
+             for row in shown.chunks(columns).zip(dims.chunks(columns)) {
+                 let row_h = row.0.iter().map(|s| s.height).fold(0.0, f64::max);
+                 for (i, (size, dim)) in row.0.iter().zip(row.1).enumerate() {
++                    // A short last row keeps the columns above it, starting from the first one.
++                    let col = if options.rtl { columns.saturating_sub(i + 1) } else { i };
+                     let centred = ((widest - dim.width) * scale / 2.0).max(0.0);
+-                    let x = (content_w - row_w) / 2.0 + i as f64 * (slot + gap) + centred;
++                    let x = (content_w - row_w) / 2.0 + col as f64 * (slot + gap) + centred;
+                     rects.push(Rect::from_origin_size(Point::new(x, y), *size));
+                 }
+                 y += row_h + gap;
+diff --git a/crates/pages/src/layout_tests.rs b/crates/pages/src/layout_tests.rs
+index 71055b46c7..b8b47a5dcb 100644
+--- a/crates/pages/src/layout_tests.rs
++++ b/crates/pages/src/layout_tests.rs
+@@ -76,4 +76,172 @@ fn a_page_fit_two_up_row_fits_the_spread_with_and_without_a_cover() {
+     }
+ }
+ 
++
++#[trial]
++fn continuous_fit_shows_one_whole_page_without_the_next() {
++    let sizes = [LETTER; 3];
++    let room = viewport();
++    let spacings = [
++        ("margin = 2 * gap", SPACING),
++        ("gap < margin < 2 * gap", PageSpacing { gap: 16.0, margin: 20.0, ..SPACING }),
++        ("margin = gap", PageSpacing { gap: 18.0, margin: 18.0, ..SPACING }),
++    ];
++    let alone = |laid: &PagedLayout, page: usize, top: f64, label: &str| {
++        let bottom = top + room.height;
++        let shown = laid.rects[page];
++        assert!(shown.y0 >= top - 1e-6 && shown.y1 <= bottom + 1e-6, "{label}: page {page} fits whole: {shown:?} in {top}..{bottom}");
++        for (other, r) in laid.rects.iter().enumerate() {
++            if other != page {
++                assert!(r.y1 <= top + 1e-6 || r.y0 >= bottom - 1e-6, "{label}: page {other} stays out of sight: {r:?} in {top}..{bottom}");
++            }
++        }
++    };
++    for (name, spacing) in spacings {
++        for fit in [Fit::Page, Fit::Height] {
++            let options = LayoutOptions { continuous: true, ..LayoutOptions::ACROBAT };
++            let Some(scale) = fit_scale(&sizes, room, fit, &options, &spacing, Some(0)) else {
++                panic!("{name} {fit:?}: a fit has a scale");
++            };
++            let laid = place_pages(&sizes, scale, room, &options, &spacing);
++            // At the top of the document, page 0 starts `margin` below 0.
++            alone(&laid, 0, 0.0, &format!("{name} {fit:?} at top"));
++            // Going to page 1 puts its top one `gap` below the viewport top (where page 0 ends).
++            let goto_page_1 = laid.rects[1].y0 - spacing.gap;
++            alone(&laid, 1, goto_page_1, &format!("{name} {fit:?} at page 1"));
++
++            // One page on its own keeps `margin` above and below it.
++            let single = LayoutOptions { continuous: false, ..options };
++            let Some(single_scale) = fit_scale(&sizes, room, fit, &single, &spacing, Some(0)) else {
++                panic!("{name} {fit:?}: a single-page fit has a scale");
++            };
++            let single_laid = place_pages(&sizes, single_scale, room, &single, &spacing);
++            assert!(single_laid.rects[0].height() <= room.height - 2.0 * spacing.margin + 1e-6, "{name} {fit:?}: single-page fit keeps both margins");
++            if spacing.margin > spacing.gap {
++                assert!(scale > single_scale, "{name} {fit:?}: continuous fits larger ({scale}) than single-page ({single_scale})");
++            } else {
++                assert!((scale - single_scale).abs() < 1e-9, "{name} {fit:?}: equal gap and margin keep the same scale");
++            }
++        }
++    }
++    // With page gaps hidden, continuous Fit::Page still leaves room for the top margin so page 0 fits whole at the top.
++    let gapless = LayoutOptions { continuous: true, page_gaps: false, ..LayoutOptions::ACROBAT };
++    let Some(scale) = fit_scale(&sizes, room, Fit::Page, &gapless, &SPACING, Some(0)) else {
++        panic!("gapless: Fit::Page has a scale");
++    };
++    let laid = place_pages(&sizes, scale, room, &gapless, &SPACING);
++    alone(&laid, 0, 0.0, "gapless at top");
++}
++
++#[trial]
++fn columns_flow_from_the_right_when_rtl() {
++    let vp = Size::new(1300.0, 700.0);
++    let ltr_opts = LayoutOptions { min_columns: 2, ..LayoutOptions::WORD };
++    let rtl_opts = LayoutOptions { rtl: true, ..ltr_opts };
++    let ltr = place_pages(&[LETTER; 3], 0.7, vp, &ltr_opts, &SPACING);
++    let rtl = place_pages(&[LETTER; 3], 0.7, vp, &rtl_opts, &SPACING);
++    assert_eq!((ltr.columns, rtl.columns), (2, 2));
++    assert_eq!(rtl.size, ltr.size);
++    assert_eq!(rtl.rects[0].y0, rtl.rects[1].y0);
++    assert!(rtl.rects[0].x0 > rtl.rects[1].x1, "page 1 starts on the right: {:?}", rtl.rects);
++    assert_eq!((rtl.rects[0].x0, rtl.rects[1].x0), (ltr.rects[1].x0, ltr.rects[0].x0), "row is mirrored");
++    assert!(rtl.rects[2].y0 > rtl.rects[0].y1 && rtl.rects[2].x0 == rtl.rects[0].x0, "short last row sits under the right column: {:?}", rtl.rects);
++    for (page, rect) in rtl.rects.iter().enumerate() {
++        assert_eq!(page_at(&rtl, rect.center()), Some(page));
++    }
++    let bad = place_pages(&[Size::new(f64::NAN, f64::INFINITY), Size::new(-1.0, 0.0)], f64::NAN, Size::new(f64::NAN, -1.0), &rtl_opts, &SPACING);
++    assert!(bad.size.is_finite() && bad.rects.iter().all(|r| r.min_x().is_finite() && r.max_y().is_finite()), "{:?}", bad.rects);
++}
++
++#[trial]
++fn two_up_rtl_puts_the_earlier_page_on_the_right() {
++    // Widths differ between the pages of a pair, so the right slot is not a swap of origins.
++    let sizes = [Size::new(500.0, 700.0), Size::new(300.0, 700.0), LETTER, LETTER, LETTER];
++    let ltr = LayoutOptions { display: PageDisplay::TwoUp, continuous: false, ..LayoutOptions::ACROBAT };
++    let rtl = LayoutOptions { rtl: true, ..ltr };
++    let left_to_right = place_pages(&sizes, 1.0, viewport(), &ltr, &SPACING);
++    let right_to_left = place_pages(&sizes, 1.0, viewport(), &rtl, &SPACING);
++
++    // The spread's outer edges are the same in both orders; only the slots' occupants change.
++    for row in [0usize..2, 2..4] {
++        let ltr_row = row.clone().map(|p| left_to_right.rects[p]).reduce(|a, b| a.union(b));
++        let rtl_row = row.clone().map(|p| right_to_left.rects[p]).reduce(|a, b| a.union(b));
++        assert_eq!(ltr_row, rtl_row, "row {row:?} keeps its edges");
++    }
++    // Page 0 sits right of page 1, page 2 right of page 3.
++    assert!(right_to_left.rects[0].x0 > right_to_left.rects[1].x0, "page 0 right of page 1");
++    assert!(right_to_left.rects[2].x0 > right_to_left.rects[3].x0, "page 2 right of page 3");
++    // The right page's left edge starts the gap after the left page's right edge.
++    assert_eq!(right_to_left.rects[0].x0, right_to_left.rects[1].x1 + SPACING.gap, "one gap between the pair");
++    // A shorter page is still centred vertically on the taller one.
++    assert_eq!(right_to_left.rects[0].y0, right_to_left.rects[1].y0, "same height, same top");
++    // The last page, alone, is centred in both orders, as the mirror image of a centred page is itself.
++    assert_eq!(right_to_left.rects[4], left_to_right.rects[4], "the lone page stays centred");
++
++    // Left-to-right is untouched: page 0 left of page 1.
++    assert!(left_to_right.rects[0].x0 < left_to_right.rects[1].x0, "page 0 left of page 1");
++}
++
++#[trial]
++fn two_up_rtl_keeps_the_cover_on_its_own() {
++    let options = LayoutOptions { display: PageDisplay::TwoUp, cover: true, rtl: true, continuous: false, ..LayoutOptions::ACROBAT };
++    let laid = place_pages(&[LETTER; 5], 0.5, viewport(), &options, &SPACING);
++    // The cover sits alone left of the centre line, the mirror of left-to-right's right slot.
++    assert!(laid.rects[0].x1 <= 500.0, "cover left of the centre line");
++    // The first spread is (1, 2) with page 1 on the right, on one row.
++    assert_eq!(laid.rects[1].y0, laid.rects[2].y0, "the first spread shares a row");
++    assert!(laid.rects[1].x0 > laid.rects[2].x0, "page 1 right of page 2");
++    assert_eq!(laid.rects[1].x0, laid.rects[2].x1 + SPACING.gap, "one gap between the pair");
++    // Rows group as left-to-right does: the right-to-left order changes slots, not spreads.
++    assert_eq!(shown_row(5, 1, &options), 1..3);
++    assert_eq!(shown_row(5, 3, &options), 3..5);
++}
++
++#[trial]
++fn two_up_rtl_mirrors_left_to_right_and_stays_inside_the_content() {
++    // A wide odd last page, and zooms far past the viewport where a row is wider than it. A cover wider than half the
++    // widest spread, and the only page as a cover past the viewport, still keep their side of the centre line.
++    let wide_last = [LETTER, LETTER, Size::new(1400.0, 600.0)];
++    let wide_cover = [Size::new(1400.0, 600.0), LETTER, LETTER];
++    let cases: [(&[Size], f64, bool); 9] = [
++        (&[LETTER], 6.0, false),
++        (&wide_last, 6.0, false),
++        (&wide_last, 6.0, true),
++        (&wide_last, 0.5, false),
++        (&wide_last, 0.5, true),
++        (&[LETTER; 5], 0.5, true),
++        (&[LETTER; 4], 0.5, true),
++        (&wide_cover, 1.0, true),
++        (&[LETTER], 3.0, true),
++    ];
++    for (sizes, scale, cover) in cases {
++        let ltr = LayoutOptions { display: PageDisplay::TwoUp, cover, ..LayoutOptions::ACROBAT };
++        let rtl = LayoutOptions { rtl: true, ..ltr };
++        let left_to_right = place_pages(sizes, scale, viewport(), &ltr, &SPACING);
++        let right_to_left = place_pages(sizes, scale, viewport(), &rtl, &SPACING);
++        let width = right_to_left.size.width;
++        assert_eq!(right_to_left.size, left_to_right.size, "{} pages at {scale}, cover {cover}: same content", sizes.len());
++        for (page, (r, l)) in right_to_left.rects.iter().zip(&left_to_right.rects).enumerate() {
++            assert!(r.x0 >= 0.0 && r.x1 <= width + 1e-6, "page {page} of {} at {scale}, cover {cover}: {r:?} inside 0..{width}", sizes.len());
++            // The mirror image about the content's centre line, on the same row.
++            assert!(
++                (r.x0 - (width - l.x1)).abs() < 1e-6 && (r.x1 - (width - l.x0)).abs() < 1e-6,
++                "page {page} at {scale}, cover {cover}: {r:?} mirrors {l:?}"
++            );
++            assert_eq!((r.y0, r.y1), (l.y0, l.y1), "page {page} keeps its row");
++        }
++        for (order, layout) in [("ltr", &left_to_right), ("rtl", &right_to_left)] {
++            for (page, rect) in layout.rects.iter().enumerate() {
++                assert!(rect.x0 >= 0.0 && rect.x1 <= width + 1e-6, "{order} page {page} at {scale}, cover {cover}: {rect:?} inside 0..{width}");
++            }
++        }
++        if cover {
++            // The cover keeps the slot of a spread's second page, clear of the centre line.
++            let (centre, gap) = (width / 2.0, SPACING.gap);
++            let (r, l) = (right_to_left.rects[0], left_to_right.rects[0]);
++            assert!(r.x1 <= centre - gap / 2.0 + 1e-6, "{} pages at {scale}: the rtl cover {r:?} stays left of the centre {centre}", sizes.len());
++            assert!(l.x0 >= centre + gap / 2.0 - 1e-6, "{} pages at {scale}: the ltr cover {l:?} stays right of the centre {centre}", sizes.len());
++        }
++    }
++}
++
+ // Every zoom the view offers lays out as shown: 6400 % is not cut to a smaller scale.
+diff --git a/crates/pages/src/ui/sync_views.rs b/crates/pages/src/ui/sync_views.rs
+index cf072af3b3..8cd81b1a6b 100644
+--- a/crates/pages/src/ui/sync_views.rs
++++ b/crates/pages/src/ui/sync_views.rs
+@@ -186,9 +186,9 @@ fn cut_band(rect: Rect, height: f32) -> (Rect, Rect) {
+     (Rect::from_min_max(rect.min, pos2(rect.max.x, edge)), Rect::from_min_max(pos2(rect.min.x, edge), rect.max))
+ }
+ 
+-/// The follower takes the leader's zoom, layout and rotation, its scroll offset once the leader has moved since the
+-/// last copy, and, when one page shows at a time, the leader's current page once it has changed (a continuous view's
+-/// current page follows from the offset). Returns whether anything changed.
++/// The follower takes the leader's zoom, layout (its reading order too) and rotation, its scroll offset once the leader
++/// has moved since the last copy, and, when one page shows at a time, the leader's current page once it has changed (a
++/// continuous view's current page follows from the offset). Returns whether anything changed.
+ // pdfcraft: crates/ui-egui/src/workflows/compare_ui.rs:362 `compare_area`.
+ fn follow(leader: &PageViewState, follower: &mut PageViewState, last_offset: &mut Option<(f64, f64)>, last_current: &mut Option<usize>) -> bool {
+     let before = follower.clone();
+@@ -197,6 +197,7 @@ fn follow(leader: &PageViewState, follower: &mut PageViewState, last_offset: &mu
+     follower.display = leader.display;
+     follower.continuous = leader.continuous;
+     follower.cover = leader.cover;
++    follower.rtl = leader.rtl;
+     follower.page_gaps = leader.page_gaps;
+     follower.hide_white_space = leader.hide_white_space;
+     follower.rotation = leader.rotation;
+@@ -204,6 +205,10 @@ fn follow(leader: &PageViewState, follower: &mut PageViewState, last_offset: &mu
+         follower.offset = leader.offset;
+         *last_offset = Some(leader.offset);
+     }
++    // Every pass, not only on a copy: a follower that drew no pages placed nothing, and still shows the leader's place.
++    if follower.offset == leader.offset {
++        follower.placed = leader.placed;
++    }
+     if *last_current != Some(leader.current) {
+         if !leader.continuous {
+             follower.go_to(leader.current);
+diff --git a/crates/pages/src/ui/view.rs b/crates/pages/src/ui/view.rs
+index 418a226001..b68b32b21b 100644
+--- a/crates/pages/src/ui/view.rs
++++ b/crates/pages/src/ui/view.rs
+@@ -88,8 +88,19 @@ pub struct PageViewState {
+     pub display: PageDisplay,
+     /// Every page scrolls past; off shows one row (a page or a spread) at a time.
+     pub continuous: bool,
+-    /// Two-page spreads start with the first page alone.
++    /// Two-page spreads start with the first page alone. A new two-page view with no offset placed and
++    /// no go-to moves sideways just far enough to show the cover.
+     pub cover: bool,
++    /// Right-to-left reading order ([`LayoutOptions::rtl`]): two-page spreads are the mirror image
++    /// of left to right, the earlier page of each pair on the right and the cover alone left of the
++    /// centre line, while a page alone at the end, or the only page without a cover, stays centred
++    /// (PdfCraft's #2339); a new view with `offset.0` left at 0 and no go-to starts at the right
++    /// edge of the row it shows, where reading begins; at a spread's edge plain Left turns forward
++    /// and Right back, while Cmd or Ctrl with them, Page Up and Down, Home, End, Up and Down keep
++    /// document order. Right-to-left columns turn with the arrows in document order and open at the
++    /// left edge. The view lays out with this value, not the `rtl` of the options it is given, as it
++    /// does for `display`, `cover` and `continuous`.
++    pub rtl: bool,
+     /// Separate pages with a gap and shadow; off joins adjacent page edges.
+     pub page_gaps: bool,
+     /// [`Fit::Width`] or [`Fit::Page`] refit as the view resizes; [`Fit::None`] keeps `zoom`.
+@@ -103,7 +114,7 @@ pub struct PageViewState {
+     /// The view's rotation in degrees clockwise (0, 90, 180 or 270). The app applies it in [`PageSource::page_size`]
+     /// and its renders; the view keeps it so views that follow each other ([`SyncedViews`](super::SyncedViews))
+     /// agree on it. Each pass turns any other value into one of the four (`450` is `90`), so a caller may add `90`
+-    /// to the value it reads. A pass that finds the rotation, `display`, `continuous`, `cover` or `fit` other than
++    /// to the value it reads. A pass that finds the rotation, `display`, `continuous`, `cover`, `rtl` or `fit` other than
+     /// the layout it placed last keeps the current page in view, as a go-to to its top.
+     pub rotation: u16,
+     /// Where the next pass takes the view. A pass with no pointer zoom takes it and clears it; while a pointer zoom
+@@ -114,6 +125,8 @@ pub struct PageViewState {
+     /// A page or spread the next pass turns to: forward when `true`; that pass clears it.
+     #[serde(skip)]
+     pub turn: Option<bool>,
++    /// A view with pages placed `offset`, or a follower copied it from one, so a new view keeps it even at 0.
++    pub(crate) placed: bool,
+ }
+ 
+ /// Where the creative set's page view ([`ComponentSet::Creative`](craft_theme::ComponentSet::Creative)) takes its
+@@ -206,6 +219,7 @@ impl PageViewState {
+             display: defaults.display,
+             continuous: defaults.continuous,
+             cover: false,
++            rtl: false,
+             page_gaps: defaults.page_gaps,
+             fit: defaults.fit,
+             zoom: defaults.zoom,
+@@ -214,6 +228,7 @@ impl PageViewState {
+             rotation: 0,
+             go_to: None,
+             turn: None,
++            placed: false,
+         }
+     }
+ 
+@@ -1076,7 +1091,7 @@ fn run_pass(
+     let (vw, vh) = (build.viewport.width, build.viewport.height);
+     let count = build.sizes.len();
+ 
+-    // A display, continuous, cover, fit or rotation other than the layout placed last keeps the current page in
++    // A display, continuous, cover, rtl order, fit or rotation other than the layout placed last keeps the current page in
+     // view. Writing a field to the value it has changes nothing, and the first pass has no layout to differ from.
+     let previous = mem.layout.take();
+     let reposition = state.go_to.is_none() && previous.as_ref().is_some_and(|(key, _)| key.display_differs(&state));
+@@ -1109,6 +1124,29 @@ fn run_pass(
+     if reposition && let Some(top) = state.go_to {
+         state.offset = go_to_offset(top, &geo, state.continuous, state.offset, (vw, vh), &build.spacing, build.go_to_place);
+     }
++    // Left to right, a new view starts at x = 0, where reading begins, unless its current row does not show there: a
++    // cover sits right of the centre line of content at least two covers wide, so in a narrow view it can start past
++    // it. The view then moves just far enough to show the row, or to the row's left edge when it is wider than the
++    // view. Right to left, two-page spreads begin at their right edge, so a new view starts at the right edge of the
++    // current row; else a spread wider than the view would open on its later page and the first Left would turn past
++    // the earlier one unseen. The row's edge, not the content's: a cover sits left of the centre line, and a wider
++    // spread after it would put the content's right edge past it. Both apply to a view with no offset placed and no
++    // go-to.
++    if mem.offset.is_none() && !state.placed && state.go_to.is_none() && state.display == PageDisplay::TwoUp && state.offset.0 == 0.0 {
++        let (lo, hi) = offset_range(geo.doc.x0, geo.doc.x1, vw);
++        let side = build.spacing.side;
++        let row = row_rect(&geo, state.current, &build.layout_options(&state));
++        let x = match row {
++            Some(row) if state.rtl => row.x1 + side - vw,
++            None if state.rtl => hi,
++            Some(row) if row.width() + 2.0 * side <= vw => clamp_between(0.0, row.x1 + side - vw, row.x0 - side),
++            Some(row) => row.x0 - side,
++            None => 0.0,
++        };
++        if state.rtl || x != 0.0 {
++            state.offset.0 = clamp_between(x, lo, hi);
++        }
++    }
+     state.zoom = geo.scale / SCREEN_POINTS_PER_POINT;
+ 
+     // The canvas folded the wheel, a pinch and the view commands into the view it settled on: a different zoom is the
+@@ -1496,11 +1534,11 @@ impl Pending {
+         }
+         // Turned by Left or Right at an edge, a row wider than the view starts at the edge the reader comes from, so
+         // the next key scrolls across it rather than turning again.
+-        if let Some(forward) = keys.across.filter(|_| state.current != before_turn)
++        if let Some(right) = keys.across.filter(|_| state.current != before_turn)
+             && let Some(row) = row_rect(&geo, state.current, &options)
+             && row.width() + 2.0 * build.spacing.side > vw
+         {
+-            want.0 = if forward { row.x0 - build.spacing.side } else { row.x1 + build.spacing.side - vw };
++            want.0 = if right { row.x0 - build.spacing.side } else { row.x1 + build.spacing.side - vw };
+         }
+         if let Some(bar) = bar_want {
+             want = bar.offset;
+@@ -1517,11 +1555,18 @@ impl Pending {
+ 
+         let (xs, ys) = (offset_range(geo.doc.x0, geo.doc.x1, vw), geo.y_range(vh));
+         let offset = (want.0.clamp(xs.0, xs.1), want.1.clamp(ys.0, ys.1));
++        // A pass with no pages places nothing: the pages that arrive later still open where reading begins. A place the
++        // state already carries (a restored one) stays while the pass leaves the horizontal offset where it is.
++        if count > 0 {
++            state.placed = true;
++        } else if offset.0 != state.offset.0 {
++            state.placed = false;
++        }
+         state.offset = offset;
+         if state.continuous && count > 0 && !went && mem.offset.is_some_and(|last| last != offset) {
+             state.current = shown_most(&geo.layout, state.current, offset.1, vh);
+         }
+-        mem.offset = Some(offset);
++        mem.offset = (count > 0).then_some(offset);
+         mem.layout = build.cache.borrow().clone();
+         seen.current_changed = state.current != started_on;
+         seen.next = Some(Next { started, state, mem, edit });
+@@ -1716,7 +1761,8 @@ struct KeyMoves {
+     to_end: bool,
+     /// Turn to the next (`true`) or previous row or spread.
+     turn: Option<bool>,
+-    /// The turn is Right's (`true`) or Left's at the row's edge: a wide row lands at the edge the reader comes from.
++    /// The turn is Right's (`true`) or Left's at the row's edge: a wide row lands at the edge the reader comes from,
++    /// its left edge after Right and its right edge after Left, whichever way the turn went.
+     across: Option<bool>,
+     /// Where to take the view.
+     go_to: Option<GoTo>,
+@@ -1779,14 +1825,16 @@ impl KeyMoves {
+         if direction.y != 0.0 && !lead {
+             moves.line_down(direction.y > 0.0, state, geo, rect, line);
+         } else if direction.x != 0.0 {
+-            let forward = direction.x > 0.0;
++            let right = direction.x > 0.0;
+             if lead {
+-                moves.turn = Some(forward);
+-            } else if side_edge(geo, state, options, rect, forward) {
+-                moves.turn = Some(forward);
+-                moves.across = Some(forward);
++                // Next and previous page: document order, whichever way the spreads run.
++                moves.turn = Some(right);
++            } else if side_edge(geo, state, options, rect, right) {
++                // Right-to-left spreads run leftwards, so Left turns forward there.
++                moves.turn = Some(right != (options.rtl && options.display == PageDisplay::TwoUp));
++                moves.across = Some(right);
+             } else {
+-                moves.pan.0 += if forward { line } else { -line };
++                moves.pan.0 += if right { line } else { -line };
+             }
+         }
+         moves
+@@ -1912,12 +1960,13 @@ struct LayoutKey {
+ }
+ 
+ impl LayoutKey {
+-    /// Whether `state` shows the pages otherwise than this layout: its display, continuous, cover, fit or rotation
++    /// Whether `state` shows the pages otherwise than this layout: its display, continuous, cover, rtl order, fit or rotation
+     /// differ. The zoom and the page gaps are not among them: a new zoom keeps the point at the centre instead.
+     fn display_differs(&self, state: &PageViewState) -> bool {
+         self.options.display != state.display
+             || self.options.continuous != state.continuous
+             || self.options.cover != state.cover
++            || self.options.rtl != state.rtl
+             || self.fit != state.fit
+             || self.rotation != state.rotation
+     }
+@@ -1940,7 +1989,14 @@ struct Geometry<'a> {
+ 
+ impl Geometry<'_> {
+     fn layout_options(&self, state: &PageViewState) -> LayoutOptions {
+-        LayoutOptions { display: state.display, cover: state.cover, continuous: state.continuous, page_gaps: state.page_gaps, ..self.options }
++        LayoutOptions {
++            display: state.display,
++            cover: state.cover,
++            rtl: state.rtl,
++            continuous: state.continuous,
++            page_gaps: state.page_gaps,
++            ..self.options
++        }
+     }
+ 
+     fn key(&self, state: &PageViewState) -> LayoutKey {
+diff --git a/crates/pages/tests/it/sync_views.rs b/crates/pages/tests/it/sync_views.rs
+index e1fad24a44..da8319899c 100644
+--- a/crates/pages/tests/it/sync_views.rs
++++ b/crates/pages/tests/it/sync_views.rs
+@@ -1,11 +1,13 @@
+ //! The synced pair: the caption band over each half and the room left to its view.
+ 
+ use craft_i18n::Direction;
++use craft_pages::layout::{Fit, PageDisplay};
+ use craft_pages::ui::fixtures::{DemoPages, PAPER};
+-use craft_pages::ui::{Lead, PageView, PageViewState, SyncedViews, SyncedViewsState};
++use craft_pages::ui::{Lead, PageSource, PageView, PageViewState, SyncedViews, SyncedViewsState};
++use craft_ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource};
+ use craft_ui::testing::{Fixture, trial};
+ use egui::{Rect, vec2};
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::rc::Rc;
+ 
+ /// The view rects each half's closure got, left then right.
+@@ -62,3 +64,126 @@ fn captions_sit_over_each_half_and_the_view_takes_the_rest() {
+         }
+     }
+ }
++
++/// The follower lays out its spreads in the leader's reading order, so the two halves of a compare view show the same
++/// spread order and their offsets line up.
++#[trial]
++fn the_follower_takes_the_leaders_right_to_left_spreads() {
++    let layouts: Rc<RefCell<[Vec<kurbo::Rect>; 2]>> = Rc::default();
++    let seen = Rc::clone(&layouts);
++    let pages = DemoPages::new(3);
++    let mut pair = SyncedViewsState::default();
++    let leader = PageViewState { display: PageDisplay::TwoUp, rtl: true, ..PageViewState::default() };
++    let (mut left, mut right) = (PageViewState::default(), leader);
++    let mut fixture = Fixture::new(move |ui| {
++        let mut rects: [Vec<kurbo::Rect>; 2] = Default::default();
++        SyncedViews::new("Compare", &mut pair).halves(ui, (&mut left, &mut right), |ui, rect, state, half| {
++            let label = if half == Lead::Left { "Old pages" } else { "New pages" };
++            let out = PageView::new(label, &pages, state, PAPER).show_at(ui, rect, |_, _| ());
++            rects[usize::from(half == Lead::Right)] = out.layout.rects.clone();
++            Some(out)
++        });
++        *seen.borrow_mut() = rects;
++    });
++    fixture.room(vec2(900.0, 600.0)).settle();
++    let [follower, leader] = &*layouts.borrow();
++    assert!(leader[0].x0 >= leader[1].x1, "precondition: the leader's first page sits right of its second: {leader:?}");
++    assert!(follower[0].x0 >= follower[1].x1, "the follower's first page sits right of its second too: {follower:?}");
++}
++
++/// A follower that had no view yet opens where the leader is, also when the leader is at offset 0, where a new
++/// right-to-left view would not start by itself.
++#[trial]
++fn a_follower_drawn_later_keeps_the_offset_zero_of_a_right_to_left_leader() {
++    let offsets: Rc<RefCell<[f64; 2]>> = Rc::default();
++    let (seen, open) = (Rc::clone(&offsets), Rc::new(Cell::new(false)));
++    let opened = Rc::clone(&open);
++    let pan = Rc::new(Cell::new(false));
++    let panned = Rc::clone(&pan);
++    let pages = DemoPages::new(3);
++    let mut pair = SyncedViewsState::default();
++    let mut leader = PageViewState::default();
++    (leader.display, leader.rtl, leader.fit, leader.zoom) = (PageDisplay::TwoUp, true, Fit::None, 2.0);
++    let (mut left, mut right) = (PageViewState::default(), leader);
++    let mut fixture = Fixture::new(move |ui| {
++        if panned.replace(false) {
++            right.offset.0 = 0.0;
++        }
++        SyncedViews::new("Compare", &mut pair).halves(ui, (&mut left, &mut right), |ui, rect, state, half| {
++            if half == Lead::Left && !opened.get() {
++                return None;
++            }
++            let label = if half == Lead::Left { "Old pages" } else { "New pages" };
++            Some(PageView::new(label, &pages, state, PAPER).show_at(ui, rect, |_, _| ()))
++        });
++        *seen.borrow_mut() = [left.offset.0, right.offset.0];
++    });
++    fixture.room(vec2(900.0, 600.0)).settle();
++    assert!(offsets.borrow()[1] > 0.0, "precondition: the leader opens past offset 0: {offsets:?}");
++    pan.set(true);
++    fixture.settle();
++    open.set(true);
++    fixture.settle();
++    let [follower, leader] = *offsets.borrow();
++    assert!(follower <= leader, "the follower shows what the leader shows: {follower} and {leader}");
++}
++
++/// Demo pages that are not there until `0` is raised, as a document still loading.
++struct LaterPages(Rc<Cell<usize>>, DemoPages);
++
++impl ThumbSource<usize> for LaterPages {
++    fn revision(&self, key: &usize, request: &ThumbRequest) -> Revision {
++        self.1.revision(key, request)
++    }
++
++    fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
++        self.1.render(key, request)
++    }
++}
++
++impl PageSource for LaterPages {
++    fn page_count(&self) -> usize {
++        self.0.get()
++    }
++
++    fn page_size(&self, page: usize) -> kurbo::Size {
++        self.1.page_size(page)
++    }
++}
++
++/// The same for a follower that drew a view with no pages while its document loaded.
++#[trial]
++fn a_follower_that_drew_no_pages_keeps_the_offset_zero_of_a_right_to_left_leader() {
++    let offsets: Rc<RefCell<[f64; 2]>> = Rc::default();
++    let seen = Rc::clone(&offsets);
++    let count = Rc::new(Cell::new(0));
++    let loaded = Rc::clone(&count);
++    let pan = Rc::new(Cell::new(false));
++    let panned = Rc::clone(&pan);
++    let (pages, later) = (DemoPages::new(3), LaterPages(count, DemoPages::new(3)));
++    let mut pair = SyncedViewsState::default();
++    let mut leader = PageViewState::default();
++    (leader.display, leader.rtl, leader.fit, leader.zoom) = (PageDisplay::TwoUp, true, Fit::None, 2.0);
++    let (mut left, mut right) = (PageViewState::default(), leader);
++    let mut fixture = Fixture::new(move |ui| {
++        if panned.replace(false) {
++            right.offset.0 = 0.0;
++        }
++        SyncedViews::new("Compare", &mut pair).halves(ui, (&mut left, &mut right), |ui, rect, state, half| {
++            Some(if half == Lead::Left {
++                PageView::new("Old pages", &later, state, PAPER).show_at(ui, rect, |_, _| ())
++            } else {
++                PageView::new("New pages", &pages, state, PAPER).show_at(ui, rect, |_, _| ())
++            })
++        });
++        *seen.borrow_mut() = [left.offset.0, right.offset.0];
++    });
++    fixture.room(vec2(900.0, 600.0)).settle();
++    assert!(offsets.borrow()[1] > 0.0, "precondition: the leader opens past offset 0: {offsets:?}");
++    pan.set(true);
++    fixture.settle();
++    loaded.set(3);
++    fixture.settle();
++    let [follower, leader] = *offsets.borrow();
++    assert!(follower <= leader, "the follower shows what the leader shows: {follower} and {leader}");
++}
+diff --git a/crates/pages/tests/it/views.rs b/crates/pages/tests/it/views.rs
+index 5473a99fa0..1d6ba3506d 100644
+--- a/crates/pages/tests/it/views.rs
++++ b/crates/pages/tests/it/views.rs
+@@ -1826,6 +1826,43 @@ fn reselecting_the_display_moves_nothing_and_a_change_keeps_the_current_page() {
+     }
+ }
+ 
++#[trial]
++fn flipping_the_spread_order_keeps_the_current_page_like_the_cover() {
++    // The right-to-left order keeps the rows of a spread, so only the reposition brings the view to the current
++    // page's top: a view left mid-page shows that the flip was not taken as a change of display.
++    type Change = (&'static str, fn(&mut PageViewState));
++    let changes: [Change; 2] = [("cover", |s| s.cover = !s.cover), ("right-to-left order", |s| s.rtl = !s.rtl)];
++    for (what, change) in changes {
++        let mut view = rig(
++            8,
++            state_with(|s| {
++                s.display = PageDisplay::TwoUp;
++                s.fit = Fit::Width;
++            }),
++        );
++        let fifth = view.out.borrow().rects[4];
++        view.state.borrow_mut().offset.1 = fifth.y0 + 0.3 * fifth.height();
++        view.fixture.idle(2);
++        let current = view.state.borrow().current;
++
++        let mut reference = rig(8, view.state.borrow().clone());
++        {
++            let mut state = reference.state.borrow_mut();
++            change(&mut state);
++            state.go_to(current);
++        }
++        reference.fixture.idle(2);
++        change(&mut view.state.borrow_mut());
++        view.fixture.idle(2);
++        let (got, want) = (view.state.borrow().offset, reference.state.borrow().offset);
++        assert!(
++            (got.0 - want.0).abs() < 1.0 && (got.1 - want.1).abs() < 1.0,
++            "a new {what} keeps the current page in view, as a go-to to it: {got:?} against {want:?}"
++        );
++        assert_eq!(view.state.borrow().current, current, "a new {what} keeps the current page");
++    }
++}
++
+ #[trial]
+ fn a_go_to_rect_fits_and_centres_the_rect_and_a_written_zoom_is_brought_into_range() {
+     let Rig { mut fixture, state, out, .. } = rig(5, PageViewState::default());
+@@ -2206,6 +2243,183 @@ fn right_scrolls_a_page_wider_than_the_view_then_turns_at_its_edge() {
+     assert!(left >= 0.0 && shown.rects[1].x1 - shown.offset.0 > view, "the next page shows from its left edge: {left}");
+ }
+ 
++/// In right-to-left two-page view the spreads run leftwards: plain Left turns forward and Right back, while Cmd or
++/// Ctrl with them are next and previous page in document order.
++#[trial]
++fn right_to_left_spreads_turn_forward_with_left_and_keep_document_order_with_command() {
++    let (mut fixture, state, _) = layout_rig(
++        6,
++        state_with(|s| {
++            s.fit = Fit::Page;
++            s.display = PageDisplay::TwoUp;
++            s.rtl = true;
++        }),
++    );
++    focus_canvas(&mut fixture);
++    let mut press = |key, modifiers| {
++        let before = state.borrow().current;
++        fixture.key(key, modifiers);
++        fixture.idle(2);
++        (before, state.borrow().current)
++    };
++    let (before, after) = press(Key::ArrowLeft, Modifiers::NONE);
++    assert!(after > before, "Left turns forward: {before} to {after}");
++    let (before, after) = press(Key::ArrowRight, Modifiers::NONE);
++    assert!(after < before, "Right turns back: {before} to {after}");
++    let (before, after) = press(Key::ArrowRight, Modifiers::COMMAND);
++    assert!(after > before, "Cmd+Right is the next page: {before} to {after}");
++    let (before, after) = press(Key::ArrowLeft, Modifiers::COMMAND);
++    assert!(after < before, "Cmd+Left is the previous page: {before} to {after}");
++}
++
++/// A right-to-left spread wider than the view, turned to by Left, shows from its right edge, so Left scrolls across
++/// to its left page before turning again; Right back shows the earlier spread from its left edge. No page is skipped.
++#[trial]
++fn a_wide_right_to_left_spread_is_entered_at_the_edge_the_reader_comes_from() {
++    let (mut fixture, state, out) = layout_rig(
++        6,
++        state_with(|s| {
++            s.continuous = false;
++            s.display = PageDisplay::TwoUp;
++            s.rtl = true;
++            s.fit = Fit::None;
++            s.zoom = 2.0;
++        }),
++    );
++    focus_canvas(&mut fixture);
++    // Presses of `key` until the current page changes, and how many it took.
++    let mut until_turn = |key| {
++        let before = state.borrow().current;
++        let mut presses = 0;
++        while state.borrow().current == before {
++            fixture.key(key, Modifiers::NONE);
++            fixture.idle(2);
++            presses += 1;
++            assert!(presses < 300, "{key:?} never turned from page {before}");
++        }
++        presses
++    };
++    let row = |out: &Out, pages: Range<usize>| pages.map(|page| out.rects[page]).reduce(|a, b| a.union(b)).expect("pages");
++
++    {
++        // A new view opens the first spread at its right edge, where a right-to-left reader starts: page 0 shows.
++        let shown = out.borrow();
++        let (first, view) = (shown.rects[0], f64::from(shown.view.width()));
++        assert!(row(&shown, 0..2).width() > view, "precondition: the first spread is wider than the view");
++        assert!(first.x0 < shown.offset.0 + view && first.x1 > shown.offset.0, "page 0 is on screen: {first:?} at {:?}", shown.offset);
++    }
++    let presses = until_turn(Key::ArrowLeft);
++    assert!(presses > 1, "Left scrolled across the first spread to page 1 before turning ({presses} presses)");
++    assert_eq!(state.borrow().current, 2, "Left turns forward to the next spread");
++    {
++        let shown = out.borrow();
++        let (spread, view) = (row(&shown, 2..4), f64::from(shown.view.width()));
++        assert!(spread.width() > view, "precondition: the spread is wider than the view");
++        assert!(spread.x1 - shown.offset.0 <= view && spread.x0 < shown.offset.0, "the spread shows from its right edge: {spread:?}");
++    }
++    let presses = until_turn(Key::ArrowLeft);
++    assert!(presses > 3, "Left scrolled across the spread to its left page before turning ({presses} presses)");
++    assert_eq!(state.borrow().current, 4, "the next Left turn goes on to the spread after");
++
++    until_turn(Key::ArrowRight);
++    assert_eq!(state.borrow().current, 2, "Right turns back");
++    let shown = out.borrow();
++    let (spread, view) = (row(&shown, 2..4), f64::from(shown.view.width()));
++    assert!(spread.x0 >= shown.offset.0 && spread.x1 - shown.offset.0 > view, "the earlier spread shows from its left edge: {spread:?}");
++}
++
++/// A new right-to-left two-page view with a cover opens on the cover from its right edge, not at the right edge of a
++/// later spread wider than the view, where the cover's row shows nothing.
++#[trial]
++fn a_right_to_left_view_with_a_cover_opens_on_the_cover() {
++    let (_fixture, _, out) = layout_rig(
++        3,
++        state_with(|s| {
++            s.continuous = false;
++            s.display = PageDisplay::TwoUp;
++            s.cover = true;
++            s.rtl = true;
++            s.fit = Fit::None;
++            s.zoom = 2.0;
++        }),
++    );
++    let shown = out.borrow();
++    let (cover, view) = (shown.rects[0], f64::from(shown.view.width()));
++    let spread = shown.rects[1].union(shown.rects[2]);
++    assert!(spread.width() > view, "precondition: the later spread is wider than the view");
++    assert!(spread.x1 > cover.x1 + view, "precondition: the spread's right edge is a view past the cover's");
++    assert!(
++        cover.x1 > shown.offset.0 && cover.x1 - shown.offset.0 <= view,
++        "the cover shows from its right edge: {cover:?} at {:?} in a view {view} wide",
++        shown.offset
++    );
++}
++
++/// Left to right, the content is at least two covers wide, so a lone cover past the view's width sits right of where a
++/// new view starts; the view opens with the cover's left edge showing.
++#[trial]
++fn a_left_to_right_view_with_a_cover_past_the_view_opens_on_the_cover() {
++    let (_fixture, _, out) = layout_rig(
++        1,
++        state_with(|s| {
++            s.continuous = false;
++            s.display = PageDisplay::TwoUp;
++            s.cover = true;
++            s.fit = Fit::None;
++            s.zoom = 2.0;
++        }),
++    );
++    let shown = out.borrow();
++    let (cover, view) = (shown.rects[0], f64::from(shown.view.width()));
++    assert!(cover.x0 >= view, "precondition: at x = 0 the cover {cover:?} is past a view {view} wide");
++    assert!(
++        cover.x0 >= shown.offset.0 && cover.x0 < shown.offset.0 + view,
++        "the cover shows from its left edge: {cover:?} at {:?} in a view {view} wide",
++        shown.offset
++    );
++}
++
++/// Demo pages that are not there until `0` is raised, as a document still loading.
++struct LaterPages(Rc<Cell<usize>>, DemoPages);
++
++impl ThumbSource<usize> for LaterPages {
++    fn revision(&self, key: &usize, request: &ThumbRequest) -> Revision {
++        self.1.revision(key, request)
++    }
++
++    fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
++        self.1.render(key, request)
++    }
++}
++
++impl PageSource for LaterPages {
++    fn page_count(&self) -> usize {
++        self.0.get()
++    }
++
++    fn page_size(&self, page: usize) -> kurbo::Size {
++        self.1.page_size(page)
++    }
++}
++
++#[trial]
++fn right_to_left_pages_that_arrive_after_an_empty_pass_open_at_the_right_edge() {
++    let count = Rc::new(Cell::new(0));
++    let start = state_with(|s| {
++        s.display = PageDisplay::TwoUp;
++        s.rtl = true;
++        s.fit = Fit::None;
++        s.zoom = 2.0;
++    });
++    let Rig { mut fixture, out, .. } = rig_over(LaterPages(Rc::clone(&count), DemoPages::new(6)), start, NavigationOptions::default(), true);
++    count.set(6);
++    fixture.settle();
++    let shown = out.borrow();
++    let (first, view) = (shown.rects[0], f64::from(shown.view.width()));
++    assert!(first.x1 > view, "precondition: the first page {first:?} is past a view {view} wide at x = 0");
++    assert!(first.x1 > shown.offset.0 && first.x1 <= shown.offset.0 + view, "its right edge shows: {first:?} at {:?}", shown.offset);
++}
++
+ /// In a continuous view the current page is the one that shows the most of itself, the topmost of a tie; the page
+ /// gone to stays current while it shows wholly or as much as any other, as the reader scrolls (production's rule,
+ /// not the page under the view's middle).
+@@ -3165,3 +3379,44 @@ fn detail_textures_are_evicted_when_zoom_returns_to_normal() {
+     fixture.settle();
+     assert_eq!(resident.get(), 1, "returning to normal zoom evicts the unused detail texture");
+ }
++
++/// An app that saves the view's state and restores it finds the view where it left it, also at offset 0.
++#[trial]
++fn a_restored_right_to_left_view_keeps_offset_zero() {
++    let start = state_with(|s| {
++        s.display = PageDisplay::TwoUp;
++        s.rtl = true;
++        s.fit = Fit::None;
++        s.zoom = 2.0;
++    });
++    let Rig { mut fixture, state, .. } = rig(6, start);
++    assert!(state.borrow().offset.0 > 0.0, "precondition: a new view starts past offset 0");
++    state.borrow_mut().offset.0 = 0.0;
++    fixture.settle();
++    let saved = serde_json::to_string(&*state.borrow()).expect("the state serialises");
++    let restored: PageViewState = serde_json::from_str(&saved).expect("the state restores");
++    let Rig { state, .. } = rig(6, restored);
++    assert!(state.borrow().offset.0 <= 0.0, "the restored view stays at the left edge: {:?}", state.borrow().offset);
++}
++
++/// A restored view keeps its place while its document loads: the passes with no pages do not make it a new view.
++#[trial]
++fn a_restored_right_to_left_view_keeps_offset_zero_while_its_pages_load() {
++    let start = state_with(|s| {
++        s.display = PageDisplay::TwoUp;
++        s.rtl = true;
++        s.fit = Fit::None;
++        s.zoom = 2.0;
++    });
++    let Rig { mut fixture, state, .. } = rig(6, start);
++    state.borrow_mut().offset = (0.0, 200.0);
++    fixture.settle();
++    assert!(state.borrow().offset.1 > 0.0, "precondition: the saved view is scrolled down");
++    let saved = serde_json::to_string(&*state.borrow()).expect("the state serialises");
++    let restored: PageViewState = serde_json::from_str(&saved).expect("the state restores");
++    let count = Rc::new(Cell::new(0));
++    let Rig { mut fixture, state, .. } = rig_over(LaterPages(Rc::clone(&count), DemoPages::new(6)), restored, NavigationOptions::default(), true);
++    count.set(6);
++    fixture.settle();
++    assert!(state.borrow().offset.0 <= 0.0, "the restored view stays at the left edge: {:?}", state.borrow().offset);
++}
